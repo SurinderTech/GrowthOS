@@ -1,15 +1,32 @@
 # Backend/services/email_service.py
 #
-# Brevo (Sendinblue) REST API service for sending transactional emails (OTP, Password Reset, 2FA)
+# Brevo (Sendinblue) REST API service for sending transactional emails
+# (OTP, Password Reset, 2FA, Email Verification)
 
-import os
-import httpx
 import logging
+import os
+import time
 from typing import Optional
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
 BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+BREVO_SENDERS_URL = "https://api.brevo.com/v3/senders"
+BREVO_DOMAINS_URL = "https://api.brevo.com/v3/senders/domains"
+
+DEFAULT_VERIFIED_SENDER = "hello@growthosai.tech"
+_SENDER_CACHE_TTL_S = 300.0
+_sender_cache: dict = {"expires_at": 0.0, "api_key": "", "senders": [], "domains": set()}
+
+
+def _is_production_env() -> bool:
+    return (
+        os.getenv("RENDER") is not None
+        or os.getenv("RENDER_SERVICE_ID") is not None
+        or os.getenv("ENVIRONMENT", "").strip().lower() in ("production", "prod")
+    )
 
 
 def get_brevo_api_key() -> str:
@@ -18,26 +35,134 @@ def get_brevo_api_key() -> str:
 
 def get_sender_email() -> str:
     email = os.getenv("BREVO_SENDER_EMAIL", "").strip()
-    return email if email else "surinderkumar3182@gmail.com"
+    return email if email else DEFAULT_VERIFIED_SENDER
 
 
 def get_sender_name() -> str:
-    return os.getenv("BREVO_SENDER_NAME", "GrowthOS").strip()
+    return os.getenv("BREVO_SENDER_NAME", "GrowthOS").strip() or "GrowthOS"
+
+
+async def _resolve_verified_sender(api_key: str, configured_sender: str) -> str:
+    """
+    Validates configured_sender against Brevo's active verified senders/domains.
+    If the configured sender is unverified (which Brevo SMTP relay rejects),
+    automatically falls back to the first active verified sender on the account.
+    """
+    now = time.time()
+    if (
+        _sender_cache["api_key"] != api_key
+        or now >= _sender_cache["expires_at"]
+    ):
+        try:
+            headers = {"accept": "application/json", "api-key": api_key}
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                senders_res = await client.get(BREVO_SENDERS_URL, headers=headers)
+                domains_res = await client.get(BREVO_DOMAINS_URL, headers=headers)
+
+            active_senders: list[str] = []
+            if senders_res.status_code == 200:
+                for s in senders_res.json().get("senders", []):
+                    if s.get("active") and s.get("email"):
+                        active_senders.append(s["email"].strip())
+
+            verified_domains: set[str] = set()
+            if domains_res.status_code == 200:
+                for d in domains_res.json().get("domains", []):
+                    if d.get("authenticated") and d.get("domain_name"):
+                        verified_domains.add(d["domain_name"].strip().lower())
+
+            _sender_cache["api_key"] = api_key
+            _sender_cache["senders"] = active_senders
+            _sender_cache["domains"] = verified_domains
+            _sender_cache["expires_at"] = now + _SENDER_CACHE_TTL_S
+        except Exception as exc:
+            logger.warning(f"Could not verify Brevo sender list: {exc}")
+            return configured_sender
+
+    active_senders = _sender_cache["senders"]
+    verified_domains = _sender_cache["domains"]
+    configured_lower = configured_sender.strip().lower()
+    configured_domain = configured_lower.split("@")[-1] if "@" in configured_lower else ""
+
+    if any(s.lower() == configured_lower for s in active_senders) or configured_domain in verified_domains:
+        return configured_sender
+
+    if active_senders:
+        fallback = active_senders[0]
+        logger.warning(
+            f"Configured BREVO_SENDER_EMAIL '{configured_sender}' is not verified in Brevo; "
+            f"falling back to active verified sender '{fallback}'."
+        )
+        print(
+            f"[WARNING] Brevo sender '{configured_sender}' is unverified — "
+            f"using verified sender '{fallback}' instead."
+        )
+        return fallback
+
+    return configured_sender
+
+
+async def _send_brevo_email(
+    to_email: str,
+    subject: str,
+    html_content: str,
+    dev_fallback_note: str,
+) -> bool:
+    """Posts a transactional email via Brevo REST API with honest error reporting."""
+    api_key = get_brevo_api_key()
+    if not api_key:
+        logger.error("BREVO_API_KEY environment variable is not configured.")
+        print("[ERROR] BREVO_API_KEY is not set.")
+        if not _is_production_env():
+            print(f"\n=======================================================")
+            print(f"[DEV EMAIL FALLBACK] {dev_fallback_note}")
+            print(f"=======================================================\n")
+            return True
+        return False
+
+    sender_email = await _resolve_verified_sender(api_key, get_sender_email())
+    sender_name = get_sender_name()
+
+    payload = {
+        "sender": {"name": sender_name, "email": sender_email},
+        "to": [{"email": to_email}],
+        "subject": subject,
+        "htmlContent": html_content,
+    }
+    headers = {
+        "accept": "application/json",
+        "api-key": api_key,
+        "content-type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        try:
+            response = await client.post(BREVO_API_URL, json=payload, headers=headers)
+            if response.status_code in (200, 201, 202):
+                res_data = response.json() if response.text else {}
+                msg_id = res_data.get("messageId", "")
+                logger.info(
+                    f"Email sent to {to_email} via Brevo (sender={sender_email}, messageId={msg_id})"
+                )
+                print(
+                    f"[SUCCESS] Email sent to {to_email} via Brevo! "
+                    f"(Sender: {sender_email}, Message ID: {msg_id})"
+                )
+                return True
+
+            logger.error(f"Brevo API error ({response.status_code}): {response.text}")
+            print(f"[ERROR] Brevo API returned status {response.status_code}: {response.text}")
+            return False
+        except Exception as e:
+            logger.error(f"Failed to send email via Brevo: {e}")
+            print(f"[EXCEPTION] sending Brevo email: {e}")
+            return False
 
 
 async def send_otp_email(to_email: str, otp_code: str, purpose: str = "Password Reset") -> bool:
     """
     Sends a styled HTML email containing the 6-digit OTP code using the Brevo API.
     """
-    api_key = get_brevo_api_key()
-    if not api_key:
-        logger.error("BREVO_API_KEY environment variable is not configured.")
-        print("[ERROR] BREVO_API_KEY is not set.")
-        return False
-
-    sender_email = get_sender_email()
-    sender_name = get_sender_name()
-
     subject = f"Your {purpose} Code: {otp_code} - GrowthOS"
 
     html_content = f"""
@@ -81,70 +206,34 @@ async def send_otp_email(to_email: str, otp_code: str, purpose: str = "Password 
     </html>
     """
 
-    payload = {
-        "sender": {"name": sender_name, "email": sender_email},
-        "to": [{"email": to_email}],
-        "subject": subject,
-        "htmlContent": html_content,
-    }
-
-    headers = {
-        "accept": "application/json",
-        "api-key": api_key,
-        "content-type": "application/json",
-    }
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        try:
-            response = await client.post(BREVO_API_URL, json=payload, headers=headers)
-            if response.status_code in (200, 201, 202):
-                res_data = response.json() if response.text else {}
-                msg_id = res_data.get("messageId", "")
-                logger.info(f"OTP email sent successfully to {to_email} via Brevo. Message ID: {msg_id}")
-                print(f"[SUCCESS] OTP email sent to {to_email} via Brevo! (Sender: {sender_email}, Message ID: {msg_id})")
-                return True
-            else:
-                logger.error(f"Brevo API error ({response.status_code}): {response.text}")
-                print(f"[ERROR] Brevo API returned status {response.status_code}: {response.text}")
-                print(f"\n=======================================================")
-                print(f"[DEV OTP FALLBACK] Use this code for testing:")
-                print(f"OTP Code for {to_email}: {otp_code}")
-                print(f"=======================================================\n")
-                return True
-        except Exception as e:
-            logger.error(f"Failed to send email via Brevo: {e}")
-            print(f"[EXCEPTION] sending Brevo email: {e}")
-            print(f"\n=======================================================")
-            print(f"[DEV OTP FALLBACK] Use this code for testing:")
-            print(f"OTP Code for {to_email}: {otp_code}")
-            print(f"=======================================================\n")
-            return True
+    return await _send_brevo_email(
+        to_email=to_email,
+        subject=subject,
+        html_content=html_content,
+        dev_fallback_note=f"OTP Code for {to_email}: {otp_code}",
+    )
 
 
-async def send_verification_email(to_email: str, token: str, user_name: str = "User") -> bool:
+async def send_verification_email(
+    to_email: str,
+    token: str,
+    user_name: str = "User",
+    frontend_url: Optional[str] = None,
+) -> bool:
     """
     Sends a styled HTML email containing the verification link using the Brevo API.
-    Fallback prints the link in dev logs if Brevo key is missing or fails.
     """
-    env_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
-    is_render = (
-        os.getenv("RENDER") is not None or 
-        os.getenv("RENDER_SERVICE_ID") is not None or
-        os.getenv("ENVIRONMENT", "").lower() in ["production", "prod"]
-    )
-    if env_url and "localhost" not in env_url and "127.0.0.1" not in env_url:
-        frontend_url = env_url
-    elif is_render:
-        frontend_url = "https://growthosai.tech"
-    else:
-        frontend_url = env_url or "http://localhost:3000"
+    resolved_url = (frontend_url or "").strip().rstrip("/")
+    if not resolved_url:
+        env_url = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+        if env_url and "localhost" not in env_url and "127.0.0.1" not in env_url:
+            resolved_url = env_url
+        elif _is_production_env():
+            resolved_url = "https://growthosai.tech"
+        else:
+            resolved_url = env_url or "http://localhost:3000"
 
-    verification_link = f"{frontend_url}/verify-email?token={token}"
-
-    api_key = get_brevo_api_key()
-    sender_email = get_sender_email()
-    sender_name = get_sender_name()
-
+    verification_link = f"{resolved_url}/verify-email?token={token}"
     subject = "Verify Your GrowthOS Account"
 
     html_content = f"""
@@ -188,51 +277,9 @@ async def send_verification_email(to_email: str, token: str, user_name: str = "U
     </html>
     """
 
-    if not api_key:
-        logger.warning("BREVO_API_KEY not configured. Printing dev verification link to console.")
-        print(f"\n=======================================================")
-        print(f"[DEV VERIFICATION LINK] Click or open in browser:")
-        print(f"User: {to_email}")
-        print(f"Link: {verification_link}")
-        print(f"=======================================================\n")
-        return True
-
-    payload = {
-        "sender": {"name": sender_name, "email": sender_email},
-        "to": [{"email": to_email}],
-        "subject": subject,
-        "htmlContent": html_content,
-    }
-
-    headers = {
-        "accept": "application/json",
-        "api-key": api_key,
-        "content-type": "application/json",
-    }
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        try:
-            response = await client.post(BREVO_API_URL, json=payload, headers=headers)
-            if response.status_code in (200, 201, 202):
-                logger.info(f"Verification email sent successfully to {to_email}")
-                print(f"[SUCCESS] Verification email sent to {to_email} via Brevo!")
-                print(f"[DEV] Verification Link: {verification_link}")
-                return True
-            else:
-                logger.error(f"Brevo API error ({response.status_code}): {response.text}")
-                print(f"[ERROR] Brevo API returned status {response.status_code}: {response.text}")
-                print(f"\n=======================================================")
-                print(f"[DEV VERIFICATION LINK FALLBACK] Click or open in browser:")
-                print(f"User: {to_email}")
-                print(f"Link: {verification_link}")
-                print(f"=======================================================\n")
-                return True
-        except Exception as e:
-            logger.error(f"Failed to send email via Brevo: {e}")
-            print(f"[EXCEPTION] sending verification email: {e}")
-            print(f"\n=======================================================")
-            print(f"[DEV VERIFICATION LINK FALLBACK] Click or open in browser:")
-            print(f"User: {to_email}")
-            print(f"Link: {verification_link}")
-            print(f"=======================================================\n")
-            return True
+    return await _send_brevo_email(
+        to_email=to_email,
+        subject=subject,
+        html_content=html_content,
+        dev_fallback_note=f"Verification link for {to_email}: {verification_link}",
+    )

@@ -178,7 +178,14 @@ async def register(data: RegisterRequest, request: Request, db: Session = Depend
     db.commit()
 
     # Send verification email asynchronously
-    await send_verification_email(user.email, verification_token, user.name or "User")
+    sent = await send_verification_email(
+        user.email,
+        verification_token,
+        user.name or "User",
+        frontend_url=get_frontend_url(request),
+    )
+    if not sent:
+        print(f"[ERROR] Registration verification email could not be sent to {user.email}")
 
     token = create_access_token(str(user.id), user.email)
 
@@ -299,7 +306,19 @@ async def resend_verification_email(
     db.add(ver_token)
     db.commit()
 
-    await send_verification_email(user.email, new_token, user.name or "User")
+    sent = await send_verification_email(
+        user.email,
+        new_token,
+        user.name or "User",
+        frontend_url=get_frontend_url(request),
+    )
+    if not sent:
+        db.delete(ver_token)
+        db.commit()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to send verification email. Please try again in a few minutes."
+        )
 
     return OTPResponse(
         message=f"Verification email sent to {user.email}. Please check your inbox.",
@@ -882,7 +901,13 @@ async def request_forgot_password_otp(data: RequestOTPRequest, db: Session = Dep
 
     sent = await send_otp_email(email, otp_code, purpose="Password Reset")
     if not sent:
-        raise HTTPException(status_code=500, detail="Failed to send OTP email via Brevo. Please try again later.")
+        # Roll back the OTP record so user can retry
+        db.delete(otp_record)
+        db.commit()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to send OTP email. Please check your email address or try again in a few minutes."
+        )
 
     return OTPResponse(message="A 6-digit verification code has been sent to your email.", success=True)
 
