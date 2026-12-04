@@ -35,7 +35,7 @@
 ---
 
 > [!IMPORTANT]
-> ### 📢 COMMUNITY & INVESTOR VALIDATION CALLOUT
+> ###  COMMUNITY & INVESTOR VALIDATION CALLOUT
 > **"Is Passive Learning & Distraction Killing Personal Execution?"**
 > 
 > We built **GrowthOS** because we believe **talent is everywhere, but execution environments are rare**. Most developers, engineers, and students do not fail because of a lack of learning resources—they fail because of **tutorial hell, decision fatigue, zero real-time accountability, and digital distraction**.
@@ -49,7 +49,7 @@
 
 ---
 
-## 📋 Table of Contents
+## 📋 Table of Contents:
 
 - [ Executive Summary \& Product Vision](#-executive-summary--product-vision)
 - [🎯 Target Audience \& User Personas](#-target-audience--user-personas)
