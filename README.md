@@ -140,7 +140,7 @@ GrowthOS is **the first unified system** combining automated goal decomposition,
 
 ## 🌌 The NOVA AI Engine & Multi-Agent Architecture
 
-At the core of GrowthOS lies **NOVA** (Next-gen Orchestrated Virtual Assistant), a state-machine driven AI engine powered by **LangGraph**, combined with an **AI Orchestrator** managing specialized autonomous agents.
+At the core of GrowthOS lies **NOVA** (Orchestrated Virtual Assistant), a state-machine driven AI engine powered by **LangGraph**, combined with an **AI Orchestrator** managing specialized autonomous agents.
 
 ```mermaid
 flowchart TB
